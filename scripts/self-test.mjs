@@ -3558,57 +3558,66 @@ test("static: engines.dsh 宿主版本声明（dshmarket 显示/筛选/阻断数
   // @deepseek-ai/dsh* 都要 semver.satisfies(runtime, range, {includePrerelease:true})，
   // 不满足直接拒装/跳过加载（"插件在 0.2.0 无法加载"的根因，2026-09-29 实测）。
   if (typeof top === "string") {
-    // 复刻 dshmarket satisfiesRange(v, range, {includePrerelease:true}) 的语义做冒烟：
-    // 每个 "||" 候选形如 "^x.y.z-rc.n"，展开为 >=x.y.z-rc.n <x.(y+1).0
-    const alts = top.split("||").map((s) => s.trim());
-    check(
-      "range 每个 || 候选形如 ^x.y.z-rc.n（rc 预发布落在区间内）",
-      alts.length >= 1 && alts.every((a) => /^\^\d+\.\d+\.\d+-rc\.\d+$/.test(a)),
-    );
-    const caretContains = (candidate, version) => {
-      const lo = candidate.match(/^\^(\d+)\.(\d+)\.(\d+)-rc\.(\d+)$/);
-      const hi = version.match(/^(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$/);
-      if (!lo || !hi) return false;
-      const n = (x) => Number(x);
-      // [major, minor, patch, rc]；同号下正式版（rc=∞）> 一切 rc
-      const lower = [n(lo[1]), n(lo[2]), n(lo[3]), n(lo[4])];
-      const ver = [n(hi[1]), n(hi[2]), n(hi[3]), hi[4] === undefined ? Infinity : n(hi[4])];
-      // >= x.y.z-rc.n
-      for (let i = 0; i < 3; i++) { if (ver[i] !== lower[i]) return ver[i] > lower[i]; }
-      if (ver[3] < lower[3]) return false;
-      // < x.(y+1).0 ⇔ major/minor 与下界同号（patch 相等已在上面确立）
-      return ver[0] === lower[0] && ver[1] === lower[1];
-    };
-    check(
-      "0.2.0-rc.1 落在 range 内（boot 兼容硬门需要，否则拒装）",
-      alts.some((a) => caretContains(a, "0.2.0-rc.1")),
-    );
-    // dshmarket 的 peer 诊断（src/check.ts satisfiesRange，不带 includePrerelease）
-    // 按 npm 默认预发布准入求值：带预发布标签的版本只会被「同 [major,minor,patch]
-    // tuple 且自身带预发布」的 || 候选接纳。profile 里 pnpm 会把 peer 解析到插件
-    // 嵌套 node_modules 的 0.1.1-rc.2（被同 profile 其它插件的精确钉版促成），
-    // range 缺同 tuple 候选时市场即警告
-    // "peer range ... does not match resolved 0.1.1-rc.2"（2026-10-19 实测，修复=补 ^0.1.1-rc.0）。
-    const npmAdmits = (candidate, version) => {
-      const lo = candidate.match(/^\^(\d+)\.(\d+)\.(\d+)-rc\.(\d+)$/);
-      const hi = version.match(/^(\d+)\.(\d+)\.(\d+)-rc\.(\d+)$/);
-      if (!lo || !hi) return false;
-      if (lo[1] !== hi[1] || lo[2] !== hi[2] || lo[3] !== hi[3]) return false;
-      // >= 下界（同 tuple 下按 rc 序）；^ 上界在同 minor 内必然满足
-      return Number(hi[4]) >= Number(lo[4]);
-    };
-    check(
-      "0.2.0-rc.1 被 npm 默认准入语义接纳（同 tuple 候选存在）",
-      alts.some((a) => npmAdmits(a, "0.2.0-rc.1")),
-    );
-    check(
-      "0.1.1-rc.2 被 npm 默认准入语义接纳（dshmarket peer 诊断；2026-10-19 实测 profile 嵌套解析到 0.1.1-rc.2）",
-      alts.some((a) => npmAdmits(a, "0.1.1-rc.2")),
-    );
-    check(
-      "0.2.1-rc.2 被 npm 默认准入语义接纳（当前 runtime）",
-      alts.some((a) => npmAdmits(a, "0.2.1-rc.2")),
-    );
+    // 单一区间 ">=x.y.z[-rc.n] <x.y.z"：不要多段 "||"，也必须带上限（<0.5 归一为
+    // <0.5.0-0，连 0.5.0 的预发布一起拒）。boot 硬门 evaluatePluginCompatibility 以
+    // includePrerelease:true 求值，所以 0.4.0-alpha / 0.4.0-rc / 0.4.0 / 0.4.9 都放行。
+    // 注意：单一区间不再带「同 tuple 的预发布候选」，npm 默认准入语义（不带
+    // includePrerelease）下预发布 peer 可能不被 range 接纳 —— 那是市场 peer 诊断的
+    // 警告口径，不是 boot 硬门；硬门只认 includePrerelease。
+    check("range 是单一区间（无 ||）", !top.includes("||"));
+    const bounds = top.match(/^>=(\S+) <(\S+)$/);
+    check("range 形如 >=下限 <上限", !!bounds);
+    if (bounds) {
+      const parse = (v) => {
+        const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
+        if (!m) return null;
+        return {
+          core: [Number(m[1]), Number(m[2]), Number(m[3])],
+          pre: m[4] === undefined ? [] : m[4].split(".").map((id) => (/^\d+$/.test(id) ? Number(id) : id)),
+        };
+      };
+      const compare = (a, b) => {
+        for (let i = 0; i < 3; i++) {
+          if (a.core[i] !== b.core[i]) return a.core[i] < b.core[i] ? -1 : 1;
+        }
+        // 正式版 > 任何预发布；标识符按 semver：数字 < 字母，数字比数值，字母比字典序。
+        if (a.pre.length === 0 || b.pre.length === 0) {
+          if (a.pre.length === b.pre.length) return 0;
+          return a.pre.length === 0 ? 1 : -1;
+        }
+        const len = Math.max(a.pre.length, b.pre.length);
+        for (let i = 0; i < len; i++) {
+          const x = a.pre[i];
+          const y = b.pre[i];
+          if (x === undefined) return -1;
+          if (y === undefined) return 1;
+          if (x === y) continue;
+          if ((typeof x === "number") !== (typeof y === "number")) return typeof x === "number" ? -1 : 1;
+          return x < y ? -1 : 1;
+        }
+        return 0;
+      };
+      const lower = parse(bounds[1]);
+      // "<0.5" 在 semver 里是 "<0.5.0-0"：0.5.0 的一切预发布都被拒。
+      const upperText = /^\d+$/.test(bounds[2]) ? bounds[2] + ".0.0-0"
+        : /^\d+\.\d+$/.test(bounds[2]) ? bounds[2] + ".0-0"
+        : /^\d+\.\d+\.\d+$/.test(bounds[2]) ? bounds[2] + "-0"
+        : bounds[2];
+      const upper = parse(upperText);
+      check("上下界都是合法版本", !!lower && !!upper);
+      if (lower && upper) {
+        const within = (version) => {
+          const v = parse(version);
+          return !!v && compare(v, lower) >= 0 && compare(v, upper) < 0;
+        };
+        for (const version of ["0.1.0-rc.7", "0.1.1-rc.2", "0.2.0-rc.1", "0.2.1-rc.2", "0.3.0-rc.1", "0.3.0", "0.4.0-alpha.1", "0.4.0-rc.1", "0.4.0", "0.4.9"]) {
+          check(version + " 落在 range 内（boot 兼容硬门）", within(version));
+        }
+        for (const version of ["0.1.0-rc.6", "0.5.0-alpha.1", "0.5.0"]) {
+          check(version + " 落在 range 外", !within(version));
+        }
+      }
+    }
   }
 });
 

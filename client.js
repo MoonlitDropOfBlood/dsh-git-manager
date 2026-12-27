@@ -4262,7 +4262,8 @@ window.__ModuleLoader__.load({
       ctx.effect(() => () => styleTag.remove());
 
       // ctx.get 不受 inject 属性守卫限制（与 archive-manager 同款）
-      const remote = ctx.get("remote.gitManager");
+      // DSH 0.4 registers namespace services as `remote:<ns>`, 0.3 as `remote.<ns>`.
+      const remote = ctx.get("remote:gitManager") || ctx.get("remote.gitManager");
       // 客户端 workspaces 服务（核心服务，恒在；create({path}) host 侧按 canonical 路径去重）
       const workspaces = ctx.get("workspaces");
 
